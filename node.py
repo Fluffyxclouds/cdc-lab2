@@ -1,37 +1,132 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+"""One in-memory replica. Every peer has its own reliable FIFO channel."""
 import json
 import os
+import queue
+import threading
+import time
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlsplit
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+
+class Replica:
+    def __init__(self, name, peers):
+        self.name = name
+        self.lock = threading.Lock()
+        self.out = {peer: queue.Queue() for peer in peers}
+        self.sent = dict.fromkeys(peers, 0)
+        self.received = dict.fromkeys(peers, 0)
+        self.log = []
+        self.lamport = 0
+
+    def send(self, peer, kind, payload):
+        # Called with the state lock held. No network I/O under this lock.
+        self.sent[peer] += 1
+        self.out[peer].put({"source": self.name, "seq": self.sent[peer],
+                            "kind": kind, "payload": payload})
+
+    def broadcast(self, kind, payload):
+        for peer in self.out:
+            self.send(peer, kind, payload)
+
+    def say(self, text):
+        self.lamport += 1
+        message = {"text": text, "from": self.name, "lamport": self.lamport}
+        self.log.append(message)
+        self.broadcast("chat", message)
+
+    def accept_chat(self, msg):
+        self.lamport = max(self.lamport, msg["lamport"]) + 1
+        self.log.append(msg)
+
+    def receive(self, packet):
+        src, seq = packet["source"], packet["seq"]
+        if seq <= self.received[src]:
+            return 200  # the original acknowledgement was lost
+        if seq != self.received[src] + 1:
+            return 409
+        kind, data = packet["kind"], packet["payload"]
+        if kind == "chat":
+            self.accept_chat(data)
+        else:
+            return 400
+        self.received[src] = seq
+        return 200
+
+    def handle(self, method, path, data):
+        if method == "GET":
+            if path == "/health":
+                return 200, {"node": self.name}
+            if path == "/log":
+                return 200, {"messages": self.log}
+        if method == "POST":
+            if path == "/peer":
+                return self.receive(data), {}
+            if path == "/say":
+                self.say(data["text"])
+                return 200, {}
+        return 404, {"error": "unknown endpoint"}
+
+
+def deliver(address, outbox):
+    """Retry the head until acknowledged before starting the next packet."""
+    while True:
+        packet = outbox.get()
+        if packet is None:
+            return
+        body = json.dumps(packet).encode()
+        while True:
+            conn = HTTPConnection(address, timeout=0.65)
+            try:
+                conn.request("POST", "/peer", body, {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                response.read()
+                if response.status == 200:
+                    break
+            except (OSError, HTTPException):
+                pass
+            finally:
+                conn.close()
+            time.sleep(0.08)
+        outbox.task_done()
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, status, body):
-        data = json.dumps(body).encode()
+    def dispatch(self):
+        state = self.server.replica
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            data = json.loads(self.rfile.read(size) or b"{}")
+            path = unquote(urlsplit(self.path).path)
+            with state.lock:
+                status, result = state.handle(self.command, path, data)
+                body = json.dumps(result).encode()
+        except (ValueError, KeyError, TypeError):
+            status, body = 400, b'{"error":"invalid request"}'
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass  # a retry will be acknowledged without repeating the event
 
-    def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
-
-    def do_GET(self):
-        if self.path == "/health":
-            return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
-
-    def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
-
-    def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+    do_GET = do_POST = do_PUT = dispatch
 
     def log_message(self, *args):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+def make_server(address, name, peers):
+    server = ThreadingHTTPServer(address, Handler)
+    server.replica = Replica(name, peers)
+    for peer, target in peers.items():
+        threading.Thread(target=deliver, args=(target, server.replica.out[peer]),
+                         daemon=True).start()
+    return server
+
+
+if __name__ == "__main__":
+    targets = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",") if p}
+    make_server(("0.0.0.0", 8000), os.environ["NODE_ID"], targets).serve_forever()
