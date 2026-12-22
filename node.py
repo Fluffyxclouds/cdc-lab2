@@ -19,6 +19,8 @@ class Replica:
         self.log = []
         self.lamport = 0
         self.vc = {}
+        self.seen = {}
+        self.pending = []
 
     def send(self, peer, kind, payload):
         # Called with the state lock held. No network I/O under this lock.
@@ -35,8 +37,25 @@ class Replica:
         self.tick()
         message = {"text": text, "from": self.name, "lamport": self.lamport,
                    "vc": self.vc.copy()}
-        self.log.append(message)
-        self.broadcast("chat", message)
+        # Dependencies describe the log immediately BEFORE this send.
+        self.broadcast("chat", {"msg": message, "seen": self.seen.copy()})
+        self.show(message)
+        self.drain()
+
+    def show(self, msg):
+        self.log.append(msg)
+        sender = msg["from"]
+        self.seen[sender] = self.seen.get(sender, 0) + 1
+
+    def drain(self):
+        # A delivery can unlock a message earlier in the waiting list.
+        while self.pending:
+            for i, item in enumerate(self.pending):
+                if all(self.seen.get(n, 0) >= k for n, k in item["seen"].items()):
+                    self.accept_chat(self.pending.pop(i)["msg"])
+                    break
+            else:
+                return
 
     def tick(self):
         self.vc[self.name] = self.vc.get(self.name, 0) + 1
@@ -46,7 +65,7 @@ class Replica:
             self.vc[n] = max(count, self.vc.get(n, 0))
         self.tick()
         self.lamport = max(self.lamport, msg["lamport"]) + 1
-        self.log.append(msg)
+        self.show(msg)
 
     def receive(self, packet):
         src, seq = packet["source"], packet["seq"]
@@ -56,7 +75,8 @@ class Replica:
             return 409
         kind, data = packet["kind"], packet["payload"]
         if kind == "chat":
-            self.accept_chat(data)
+            self.pending.append(data)
+            self.drain()
         else:
             return 400
         self.received[src] = seq
