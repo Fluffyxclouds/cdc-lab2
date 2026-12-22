@@ -18,6 +18,7 @@ class Replica:
         self.received = dict.fromkeys(peers, 0)
         self.log = []
         self.lamport = 0
+        self.vc = {}
 
     def send(self, peer, kind, payload):
         # Called with the state lock held. No network I/O under this lock.
@@ -31,11 +32,19 @@ class Replica:
 
     def say(self, text):
         self.lamport += 1
-        message = {"text": text, "from": self.name, "lamport": self.lamport}
+        self.tick()
+        message = {"text": text, "from": self.name, "lamport": self.lamport,
+                   "vc": self.vc.copy()}
         self.log.append(message)
         self.broadcast("chat", message)
 
+    def tick(self):
+        self.vc[self.name] = self.vc.get(self.name, 0) + 1
+
     def accept_chat(self, msg):
+        for n, count in msg["vc"].items():
+            self.vc[n] = max(count, self.vc.get(n, 0))
+        self.tick()
         self.lamport = max(self.lamport, msg["lamport"]) + 1
         self.log.append(msg)
 
