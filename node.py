@@ -9,6 +9,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
 
+def covered(x, y):
+    """True when y includes all events in x (including equality)."""
+    return all(y.get(n, 0) >= k for n, k in x.items())
+
+
 class Replica:
     def __init__(self, name, peers):
         self.name = name
@@ -21,6 +26,8 @@ class Replica:
         self.vc = {}
         self.seen = {}
         self.pending = []
+        self.store = {}
+        self.counters = {}
 
     def send(self, peer, kind, payload):
         # Called with the state lock held. No network I/O under this lock.
@@ -51,7 +58,7 @@ class Replica:
         # A delivery can unlock a message earlier in the waiting list.
         while self.pending:
             for i, item in enumerate(self.pending):
-                if all(self.seen.get(n, 0) >= k for n, k in item["seen"].items()):
+                if covered(item["seen"], self.seen):
                     self.accept_chat(self.pending.pop(i)["msg"])
                     break
             else:
@@ -67,6 +74,23 @@ class Replica:
         self.lamport = max(self.lamport, msg["lamport"]) + 1
         self.show(msg)
 
+    def merge(self, key, version):
+        # Only maximal versions survive. A delayed old copy cannot reappear.
+        old = self.store.get(key, [])
+        vc = version["vc"]
+        self.counters[key] = max(self.counters.get(key, 0), vc.get(self.name, 0))
+        if any(covered(vc, v["vc"]) for v in old):
+            return
+        self.store[key] = [v for v in old if not covered(v["vc"], vc)] + [version]
+
+    def put(self, key, value, context):
+        # The client may not have observed other versions stored on this node.
+        vc = context.copy()
+        vc[self.name] = max(vc.get(self.name, 0), self.counters.get(key, 0)) + 1
+        version = {"value": value, "vc": vc}
+        self.merge(key, version)
+        self.broadcast("write", {"key": key, "version": version})
+
     def receive(self, packet):
         src, seq = packet["source"], packet["seq"]
         if seq <= self.received[src]:
@@ -77,6 +101,8 @@ class Replica:
         if kind == "chat":
             self.pending.append(data)
             self.drain()
+        elif kind == "write":
+            self.merge(data["key"], data["version"])
         else:
             return 400
         self.received[src] = seq
@@ -88,6 +114,13 @@ class Replica:
                 return 200, {"node": self.name}
             if path == "/log":
                 return 200, {"messages": self.log}
+        if path.startswith("/kv/") and len(path) > 4:
+            key = path[4:]
+            if method == "GET":
+                return 200, {"versions": self.store.get(key, [])}
+            if method == "PUT":
+                self.put(key, data["value"], data.get("context", {}))
+                return 200, {}
         if method == "POST":
             if path == "/peer":
                 return self.receive(data), {}
