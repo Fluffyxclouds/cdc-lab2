@@ -33,3 +33,4 @@ question before advancing its clocks and displaying the reply.
 We also ran the chaos test with seeds 1, 18, 42, 123, 2026 and 2406 on three
 local HTTP servers with simulated timeouts. All six runs retained every cart
 item and delivered each message once in causal order.
+To repeat the seed 18 case with Docker, run `SEED=18 ./test.sh -k part5`.
