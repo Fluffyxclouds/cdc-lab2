@@ -4,6 +4,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
@@ -28,6 +29,8 @@ class Replica:
         self.pending = []
         self.store = {}
         self.counters = {}
+        self.balance = 1000
+        self.snapshots = {}
 
     def send(self, peer, kind, payload):
         # Called with the state lock held. No network I/O under this lock.
@@ -91,6 +94,27 @@ class Replica:
         self.merge(key, version)
         self.broadcast("write", {"key": key, "version": version})
 
+    def record(self, sid):
+        # Markers share the outgoing FIFO with transfers. A later payment
+        # cannot overtake this marker, even after a lost acknowledgement.
+        self.snapshots[sid] = {
+            "balance": self.balance,
+            "open": set(self.out),
+            "in_flight": {p: [] for p in self.out},
+        }
+        self.broadcast("marker", sid)
+
+    def marker(self, src, sid):
+        if sid not in self.snapshots:
+            self.record(sid)
+        self.snapshots[sid]["open"].discard(src)
+
+    def credit(self, src, amount):
+        for snapshot in self.snapshots.values():
+            if src in snapshot["open"]:
+                snapshot["in_flight"][src].append(amount)
+        self.balance += amount
+
     def receive(self, packet):
         src, seq = packet["source"], packet["seq"]
         if seq <= self.received[src]:
@@ -103,6 +127,10 @@ class Replica:
             self.drain()
         elif kind == "write":
             self.merge(data["key"], data["version"])
+        elif kind == "transfer":
+            self.credit(src, data)
+        elif kind == "marker":
+            self.marker(src, data)
         else:
             return 400
         self.received[src] = seq
@@ -112,6 +140,14 @@ class Replica:
         if method == "GET":
             if path == "/health":
                 return 200, {"node": self.name}
+            if path == "/balance":
+                return 200, {"balance": self.balance}
+            if path.startswith("/snapshot/"):
+                snap = self.snapshots.get(path[len("/snapshot/"):])
+                if snap is None:
+                    return 404, {"error": "unknown snapshot"}
+                return 200, {"done": not snap["open"], "balance": snap["balance"],
+                             "in_flight": snap["in_flight"]}
             if path == "/log":
                 return 200, {"messages": self.log}
         if path.startswith("/kv/") and len(path) > 4:
@@ -122,6 +158,19 @@ class Replica:
                 self.put(key, data["value"], data.get("context", {}))
                 return 200, {}
         if method == "POST":
+            if path == "/snapshot":
+                sid = uuid.uuid4().hex
+                self.record(sid)
+                return 200, {"id": sid}
+            if path == "/transfer":
+                peer, amount = data["to"], data["amount"]
+                if peer not in self.out or type(amount) is not int or amount <= 0:
+                    return 400, {"error": "invalid transfer"}
+                if amount > self.balance:
+                    return 409, {"error": "insufficient balance"}
+                self.balance -= amount
+                self.send(peer, "transfer", amount)
+                return 200, {}
             if path == "/peer":
                 return self.receive(data), {}
             if path == "/say":
